@@ -1,7 +1,7 @@
 """Hermetic tests for the zagg sidecar backend pieces (no zagg installed).
 
 Protocol-shape conformance runs against ``zagg_protocol_stub`` (pinned to
-englacial/zagg 87b941ed29618ba9b1dfee1ec2668392cd1f9ac3 — see that file);
+englacial/zagg 5373699a4270431470edf3a490397161f558f82b — see that file);
 manifest parsing + reconstruction round-trips run against a synthetic
 parquet manifest in zagg's write-back schema.
 """
@@ -427,7 +427,10 @@ class TestProtocolShape:
         """Install a fake ``zagg.processing.read`` capturing the route taken.
 
         ``with_seam=True`` mirrors zagg >= 0.15 (``_read_group_full`` accepts
-        ``read_fn``); ``False`` mirrors an older zagg (no seam parameter).
+        ``read_fn``) at the #374 protocol (``io_stats`` on every route,
+        stamped with a route-distinct ``obs_read`` so tests can tell which
+        route counted); ``False`` mirrors an older zagg (no seam parameter,
+        no ``io_stats``).
         """
         import sys
         import types
@@ -435,9 +438,19 @@ class TestProtocolShape:
         calls = {}
         read_mod = types.ModuleType("zagg.processing.read")
 
-        def _planned_read_group(h5obj, group, ds, shard_key, grid, arrow=False, read_fn=None):
+        def _stamp(io_stats, n):
+            # zagg's _record_obs_read, verbatim semantics: additive, and only
+            # ever touched when a sink was passed.
+            if io_stats is not None:
+                io_stats["obs_read"] = io_stats.get("obs_read", 0) + n
+
+        def _planned_read_group(
+            h5obj, group, ds, shard_key, grid, arrow=False, read_fn=None, io_stats=None
+        ):
             calls["route"] = "planned"
             calls["read_fn"] = read_fn
+            calls["io_stats"] = io_stats
+            _stamp(io_stats, 111)
             return "planned-sentinel"
 
         def _validate_planned_config(ds):
@@ -445,9 +458,13 @@ class TestProtocolShape:
 
         if with_seam:
 
-            def _read_group_full(h5obj, group, ds, shard_key, grid, arrow=False, read_fn=None):
+            def _read_group_full(
+                h5obj, group, ds, shard_key, grid, arrow=False, read_fn=None, io_stats=None
+            ):
                 calls["route"] = "full"
                 calls["read_fn"] = read_fn
+                calls["io_stats"] = io_stats
+                _stamp(io_stats, 222)
                 return "full-sentinel"
         else:
 
@@ -455,11 +472,20 @@ class TestProtocolShape:
                 calls["route"] = "full-legacy"
                 return "full-legacy-sentinel"
 
+        def _read_group(
+            h5obj, group, ds, shard_key, grid, arrow=False, granule_url=None, io_stats=None
+        ):
+            calls["route"] = "fallback"
+            calls["io_stats"] = io_stats
+            _stamp(io_stats, 333)
+            return "fallback-sentinel"
+
         read_mod._planned_read_group = _planned_read_group
         read_mod._validate_planned_config = _validate_planned_config
         read_mod._read_group_full = _read_group_full
         proc_mod = types.ModuleType("zagg.processing")
         proc_mod.read = read_mod
+        proc_mod._read_group = _read_group
         monkeypatch.setitem(sys.modules, "zagg.processing", proc_mod)
         monkeypatch.setitem(sys.modules, "zagg.processing.read", read_mod)
         return calls
@@ -503,6 +529,119 @@ class TestProtocolShape:
         backend = sidecar_cls(store=str(tmp_path))
         with pytest.raises(ValueError, match="requires zagg >= 0.15"):
             backend.read_group(object(), "gt1l", {}, 1, grid=None)
+
+    def test_worker_kwarg_set_accepted(self, sidecar_cls, monkeypatch, tmp_path):
+        """The exact kwarg set zagg's worker builds for EVERY group read --
+        ``{"arrow": ..., "io_stats": ...}``, forwarded unconditionally since
+        zagg issue #374 -- must be accepted on both routes. The 0.3.1
+        signature lacked ``io_stats``, so every sidecar-path group read under
+        such a zagg raised TypeError (396 raised group reads, obs=0, in
+        zagg's merge benchmark run 31445198494). The counts land in the
+        caller's dict with zagg's additive ``obs_read`` semantics."""
+        self._stub_read_module(monkeypatch, with_seam=True)
+        backend = sidecar_cls(store=str(tmp_path))
+        h5obj = types.SimpleNamespace(resource="s3://bucket/GRANULE_A.h5")
+        backend._cache["GRANULE_A"] = object()  # read_fn is never invoked here
+        read_kwargs = {"arrow": False, "io_stats": {}}
+        ds = {"read_plan": {"spatial_index": "segments"}}
+        out = backend.read_group(h5obj, "gt1l", ds, 1, None, **read_kwargs)
+        assert out == "planned-sentinel"
+        assert read_kwargs["io_stats"] == {"obs_read": 111}
+        read_kwargs = {"arrow": False, "io_stats": {}}
+        out = backend.read_group(h5obj, "gt1l", {}, 1, None, **read_kwargs)
+        assert out == "full-sentinel"
+        assert read_kwargs["io_stats"] == {"obs_read": 222}
+        # One dict per granule accumulates across its group reads (the
+        # worker's fold expects a running total, not per-group values).
+        io_stats = {}
+        for _ in range(2):
+            backend.read_group(h5obj, "gt1l", ds, 1, None, arrow=False, io_stats=io_stats)
+        assert io_stats == {"obs_read": 222}
+
+    def test_io_stats_none_stays_no_op(self, sidecar_cls, monkeypatch, tmp_path):
+        """``io_stats=None`` (default) forwards NOTHING downstream -- the
+        routes see ``None`` and behavior is unchanged. This is the
+        cross-package compat gate: a pre-#374 zagg (routes without the
+        parameter) never passes the kwarg, and we never volunteer it."""
+        calls = self._stub_read_module(monkeypatch, with_seam=True)
+        backend = sidecar_cls(store=str(tmp_path))
+        h5obj = types.SimpleNamespace(resource="s3://bucket/GRANULE_A.h5")
+        backend._cache["GRANULE_A"] = object()
+        ds = {"read_plan": {"spatial_index": "segments"}}
+        assert backend.read_group(h5obj, "gt1l", ds, 1, None) == "planned-sentinel"
+        assert calls["io_stats"] is None
+        assert backend.read_group(h5obj, "gt1l", {}, 1, None, arrow=True) == "full-sentinel"
+        assert calls["io_stats"] is None
+
+    def test_granule_miss_fallback_forwards_io_stats(self, sidecar_cls, monkeypatch, tmp_path):
+        """on_miss: fallback delegates the whole group read to zagg's
+        hierarchical route, which does its own ``obs_read`` counting -- the
+        sink must ride along (and stay un-forwarded when ``None``)."""
+        calls = self._stub_read_module(monkeypatch, with_seam=True)
+        backend = sidecar_cls(store=str(tmp_path))
+        h5obj = types.SimpleNamespace(resource="s3://bucket/GRANULE_B.h5")
+        backend._cache["GRANULE_B"] = None  # the store does not cover it
+        ds = {"read_plan": {"spatial_index": "segments"}}
+        io_stats = {}
+        out = backend.read_group(h5obj, "gt1l", ds, 1, None, arrow=False, io_stats=io_stats)
+        assert out == "fallback-sentinel"
+        assert io_stats == {"obs_read": 333}
+        assert backend.read_group(h5obj, "gt1l", ds, 1, None) == "fallback-sentinel"
+        assert calls["io_stats"] is None
+
+    def test_build_miss_forwards_io_stats(self, sidecar_cls, monkeypatch, tmp_path):
+        """on_miss: build delegates to the inline write-back backend, whose
+        ``read_group`` counts ``obs_read`` itself since zagg issue #374."""
+        self._stub_read_module(monkeypatch, with_seam=True)
+
+        class _Inline:
+            def __init__(self, write_back=False, store=None):
+                pass
+
+            def read_group(self, h5obj, group, ds, shard_key, grid, arrow=False, io_stats=None):
+                if io_stats is not None:
+                    io_stats["obs_read"] = io_stats.get("obs_read", 0) + 444
+                return "built-sentinel"
+
+        inline_mod = types.ModuleType("zagg.index.inline")
+        inline_mod.InlineIndex = _Inline
+        monkeypatch.setitem(sys.modules, "zagg.index.inline", inline_mod)
+        backend = sidecar_cls(store=str(tmp_path), on_miss="build")
+        h5obj = types.SimpleNamespace(resource="s3://bucket/GRANULE_B.h5")
+        backend._cache["GRANULE_B"] = None
+        ds = {"read_plan": {"spatial_index": "segments"}}
+        io_stats = {}
+        out = backend.read_group(h5obj, "gt1l", ds, 1, None, arrow=False, io_stats=io_stats)
+        assert out == "built-sentinel"
+        assert io_stats == {"obs_read": 444}
+
+    def test_dataset_miss_counts_group_once(self, sidecar_cls, monkeypatch, tmp_path):
+        """A _ManifestMiss can fire AFTER the route already counted decoded
+        rows (coordinates decode before the missing variable is asked for),
+        and the miss delegate re-reads the whole group. The partial count
+        must be discarded -- the group lands in ``obs_read`` exactly once,
+        with the fallback's count, matching the hierarchical baseline."""
+        from h5coro_hidefix.zagg_backend import _ManifestMiss
+
+        self._stub_read_module(monkeypatch, with_seam=True)
+        read_mod = sys.modules["zagg.processing.read"]
+
+        def _stamp_then_miss(
+            h5obj, group, ds, shard_key, grid, arrow=False, read_fn=None, io_stats=None
+        ):
+            if io_stats is not None:
+                io_stats["obs_read"] = io_stats.get("obs_read", 0) + 111
+            raise _ManifestMiss("/gt1l/heights/h_ph")
+
+        read_mod._planned_read_group = _stamp_then_miss
+        backend = sidecar_cls(store=str(tmp_path))
+        h5obj = types.SimpleNamespace(resource="s3://bucket/GRANULE_A.h5")
+        backend._cache["GRANULE_A"] = object()
+        ds = {"read_plan": {"spatial_index": "segments"}}
+        io_stats = {}
+        out = backend.read_group(h5obj, "gt1l", ds, 1, None, arrow=False, io_stats=io_stats)
+        assert out == "fallback-sentinel"
+        assert io_stats == {"obs_read": 333}  # 111 from the aborted route discarded
 
     def test_build_delegate_constructed_once_under_concurrent_misses(
         self, sidecar_cls, monkeypatch, tmp_path

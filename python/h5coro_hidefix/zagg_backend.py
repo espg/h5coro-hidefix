@@ -8,11 +8,24 @@ Entry-point target for zagg's virtual-index registry::
 Implements the :class:`zagg.index.VirtualIndex` protocol as merged in
 englacial/zagg PR #163 — this implementation is written against protocol
 head ``87b941ed29618ba9b1dfee1ec2668392cd1f9ac3`` (merged to zagg main in
-``dca9a91``); the pinned surface is ``read_group(h5obj, group, data_source,
-shard_key, grid, arrow=False, granule_url=None)``, ``finish_granule(h5obj,
-granule_url)``, the ``config_keys``/``required_config_keys`` validation
-hooks, and the ``inline`` backend's write-back manifest schema
-(``MANIFEST_DTYPES``) consumed here via :mod:`h5coro_hidefix.manifest`.
+``dca9a91``), refreshed to head
+``5373699a4270431470edf3a490397161f558f82b`` for the ``io_stats``
+read-counter kwarg (zagg issue #374); the pinned surface is
+``read_group(h5obj, group, data_source, shard_key, grid, arrow=False,
+granule_url=None, io_stats=None)``, ``finish_granule(h5obj, granule_url)``,
+the ``config_keys``/``required_config_keys`` validation hooks, and the
+``inline`` backend's write-back manifest schema (``MANIFEST_DTYPES``)
+consumed here via :mod:`h5coro_hidefix.manifest`.
+
+``io_stats`` (zagg issue #374): zagg's worker passes a per-granule dict to
+every ``read_group`` and folds ``obs_read`` -- base-rate rows DECODED,
+before the shard mask and filters -- into its shard telemetry
+(``total_obs_read``). The counting itself lives in zagg's shared read
+routes (``_record_obs_read``, including the measured-zero stamp on
+pre-decode short-circuits), which this backend already delegates to through
+the ``read_fn`` seam -- so the backend only forwards the sink; it never
+invents keys of its own. Key ABSENT means unmeasured (reported as
+``None``), so ``io_stats=None`` forwards nothing and costs nothing.
 
 How a group read works
 ----------------------
@@ -378,7 +391,10 @@ class SidecarIndex(VirtualIndex):
 
     # -- protocol -------------------------------------------------------------
 
-    def _miss(self, h5obj, group, data_source, shard_key, grid, arrow, granule_url, why):
+    def _miss(
+        self, h5obj, group, data_source, shard_key, grid, arrow, granule_url, why,
+        io_stats=None,
+    ):
         if self.on_miss == "error":
             raise FileNotFoundError(
                 f"sidecar store {self.store!r} does not cover {why} (on_miss: error)"
@@ -395,20 +411,40 @@ class SidecarIndex(VirtualIndex):
                         from zagg.index.inline import InlineIndex
 
                         self._inline = InlineIndex(write_back=True, store=self.store)
+            kwargs = {"arrow": arrow}
+            if io_stats is not None:
+                kwargs["io_stats"] = io_stats
             return self._inline.read_group(
-                h5obj, group, data_source, shard_key, grid, arrow=arrow
+                h5obj, group, data_source, shard_key, grid, **kwargs
             )
         # fallback: today's hierarchical path for this group read. Resolved
         # through the package namespace at call time (same monkeypatch
-        # contract as HierarchicalIndex).
+        # contract as HierarchicalIndex). ``io_stats`` is presence-gated --
+        # unlike zagg's in-tree backends, which forward it unconditionally --
+        # because of cross-package version skew: a pre-#374 zagg has no
+        # ``io_stats`` parameter on these routes, and such a zagg never
+        # passes the kwarg here either, so gating keeps both directions
+        # working.
         import zagg.processing as _processing
 
         kwargs = {"arrow": arrow}
         if granule_url is not None:
             kwargs["granule_url"] = granule_url
+        if io_stats is not None:
+            kwargs["io_stats"] = io_stats
         return _processing._read_group(h5obj, group, data_source, shard_key, grid, **kwargs)
 
-    def read_group(self, h5obj, group, data_source, shard_key, grid, arrow=False, granule_url=None):
+    def read_group(
+        self,
+        h5obj,
+        group,
+        data_source,
+        shard_key,
+        grid,
+        arrow=False,
+        granule_url=None,
+        io_stats=None,
+    ):
         from zagg.processing.read import _planned_read_group, _validate_planned_config
 
         # Two routes, one addressing seam (mirrors zagg 0.15's inline): planned
@@ -437,18 +473,35 @@ class SidecarIndex(VirtualIndex):
             return self._miss(
                 h5obj, group, data_source, shard_key, grid, arrow, granule_url,
                 f"granule {_granule_id(h5obj.resource)!r}",
+                io_stats=io_stats,
             )
+        # ``io_stats`` buffers into a local dict and merges on SUCCESS only:
+        # a _ManifestMiss can fire after the route already counted decoded
+        # rows (coordinates decode before the missing variable is asked for),
+        # and the miss delegate below re-reads -- and re-counts -- the whole
+        # group, so merging late keeps each group counted exactly once,
+        # matching the hierarchical baseline. Presence-gated like _miss:
+        # ``None`` forwards nothing (see the fallback comment there).
+        kwargs = {
+            "arrow": arrow,
+            "read_fn": self._read_fn_for(vidx, h5obj, workers=_fetch_workers(data_source)),
+        }
+        local = None
+        if io_stats is not None:
+            local = {}
+            kwargs["io_stats"] = local
         try:
-            return route(
-                h5obj, group, data_source, shard_key, grid,
-                arrow=arrow,
-                read_fn=self._read_fn_for(vidx, h5obj, workers=_fetch_workers(data_source)),
-            )
+            out = route(h5obj, group, data_source, shard_key, grid, **kwargs)
         except _ManifestMiss as e:
             return self._miss(
                 h5obj, group, data_source, shard_key, grid, arrow, granule_url,
                 f"dataset {e.args[0]!r} of granule {_granule_id(h5obj.resource)!r}",
+                io_stats=io_stats,
             )
+        if local:
+            for k, v in local.items():
+                io_stats[k] = io_stats.get(k, 0) + v
+        return out
 
     def finish_granule(self, h5obj, granule_url: str) -> None:
         """Drop the granule's reconstructed index; forward the write-back seam.

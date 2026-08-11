@@ -213,3 +213,98 @@ class TestSidecarRoundTrip:
         assert sidecar._cache
         sidecar.finish_granule(h5obj, str(fixture_h5))
         assert not sidecar._cache
+
+
+# ---------------------------------------------------------------------------
+# io_stats read counters (zagg issue #374): the worker forwards a per-granule
+# dict to EVERY read_group as {"arrow": ..., "io_stats": ...} and folds the
+# ``obs_read`` key (base-rate rows decoded, pre-filter) into shard telemetry.
+# ---------------------------------------------------------------------------
+
+
+def _zagg_has_io_stats():
+    import inspect
+
+    return "io_stats" in inspect.signature(zagg_index.VirtualIndex.read_group).parameters
+
+
+def _read_all_groups_worker_style(backend, h5obj, ds, grid, io_stats):
+    """Mirror zagg's worker call shape exactly (worker.py: read_kwargs =
+    {"arrow": use_arrow, "io_stats": io_stats}, one dict per granule)."""
+    import pandas as pd
+
+    frames = []
+    for g in ds["groups"]:
+        read_kwargs = {"arrow": False, "io_stats": io_stats}
+        f = backend.read_group(h5obj, g, ds, 1, grid, **read_kwargs)
+        if f is not None:
+            frames.append(f)
+    return pd.concat(frames, ignore_index=True) if frames else None
+
+
+@pytest.mark.skipif(
+    not _zagg_has_io_stats(),
+    reason="installed zagg predates the io_stats protocol (zagg issue #374)",
+)
+class TestIoStats:
+    def test_worker_kwargs_collect_obs_read_matching_hierarchical(
+        self, fixture_h5, store_with_manifest
+    ):
+        """The exact worker kwarg set must be accepted (the 0.3.1 TypeError
+        regression), and the sidecar's ``obs_read`` must equal the
+        hierarchical baseline's -- both routes execute the same planned
+        slices, so they decode the same rows."""
+        import pandas as pd
+
+        from h5coro_hidefix.zagg_backend import SidecarIndex
+        from zagg.index.hierarchical import HierarchicalIndex
+
+        ds = _fixture_data_source()
+        grid = _LeafSetGrid(LEAVES)
+        ref_stats: dict = {}
+        ref = _read_all_groups_worker_style(
+            HierarchicalIndex(), _open_fixture(fixture_h5), ds, grid, ref_stats
+        )
+        got_stats: dict = {}
+        sidecar = SidecarIndex(store=str(store_with_manifest), on_miss="error")
+        got = _read_all_groups_worker_style(
+            sidecar, _open_fixture(fixture_h5), ds, grid, got_stats
+        )
+        assert ref is not None and got is not None
+        pd.testing.assert_frame_equal(got, ref)
+        assert set(got_stats) == {"obs_read"}
+        assert got_stats["obs_read"] >= len(got) > 0  # decoded >= kept
+        assert got_stats == ref_stats
+
+    def test_io_stats_none_unchanged(self, fixture_h5, store_with_manifest):
+        import pandas as pd
+
+        from h5coro_hidefix.zagg_backend import SidecarIndex
+
+        ds = _fixture_data_source()
+        grid = _LeafSetGrid(LEAVES)
+        sidecar = SidecarIndex(store=str(store_with_manifest), on_miss="error")
+        plain = _read_all_groups(sidecar, _open_fixture(fixture_h5), ds, grid)
+        counted = _read_all_groups_worker_style(
+            sidecar, _open_fixture(fixture_h5), ds, grid, {}
+        )
+        pd.testing.assert_frame_equal(counted, plain)
+
+    def test_on_miss_fallback_collects_obs_read(self, fixture_h5, tmp_path):
+        """A granule the store does not cover delegates to the hierarchical
+        route -- the counters must ride through the miss path too."""
+        from h5coro_hidefix.zagg_backend import SidecarIndex
+        from zagg.index.hierarchical import HierarchicalIndex
+
+        ds = _fixture_data_source()
+        grid = _LeafSetGrid(LEAVES)
+        ref_stats: dict = {}
+        _read_all_groups_worker_style(
+            HierarchicalIndex(), _open_fixture(fixture_h5), ds, grid, ref_stats
+        )
+        got_stats: dict = {}
+        sidecar = SidecarIndex(store=str(tmp_path / "empty"), on_miss="fallback")
+        _read_all_groups_worker_style(
+            sidecar, _open_fixture(fixture_h5), ds, grid, got_stats
+        )
+        assert got_stats == ref_stats and got_stats.get("obs_read", 0) > 0

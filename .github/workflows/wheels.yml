@@ -22,6 +22,9 @@ jobs:
             target: aarch64
     steps:
       - uses: actions/checkout@v4
+      - name: Sync version to tag
+        if: startsWith(github.ref, 'refs/tags/')
+        run: .github/scripts/sync-version.sh
       - uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.platform.target }}
@@ -44,6 +47,9 @@ jobs:
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
+      - name: Sync version to tag
+        if: startsWith(github.ref, 'refs/tags/')
+        run: .github/scripts/sync-version.sh
       - uses: PyO3/maturin-action@v1
         with:
           target: aarch64-apple-darwin
@@ -62,6 +68,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Sync version to tag
+        if: startsWith(github.ref, 'refs/tags/')
+        run: .github/scripts/sync-version.sh
       - uses: PyO3/maturin-action@v1
         with:
           command: sdist
@@ -81,8 +90,15 @@ jobs:
     permissions:
       id-token: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      # Last line of defence: refuse to upload artifacts whose filenames do not
+      # carry the tag's version. The build jobs sync the version themselves, so
+      # this only fires if that sync was skipped or defeated.
+      - name: Check artifact versions against tag
+        run: |
+          .github/scripts/check-artifact-versions.sh "$(.github/scripts/release-version.sh)" dist
       - uses: pypa/gh-action-pypi-publish@release/v1

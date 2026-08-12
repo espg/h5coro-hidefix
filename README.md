@@ -256,4 +256,6 @@ rather than from a release reads it directly and never sees the tag:
 `pip install .` or `maturin develop`, and any `cargo` consumer of a checkout.
 A stale value mislabels every one of those installs and makes `cargo metadata`
 report a version that was never released. The bump commit is part of each
-release, not an optional tidy-up — the tag and the tree must not drift.
+release, not an optional tidy-up — the tag and the tree must not drift. A
+release run emits a GitHub warning (`check-tree-version.sh`) when the two
+disagree; it never fails the job, since the artifacts are correct either way.

@@ -101,4 +101,10 @@ jobs:
       - name: Check artifact versions against tag
         run: |
           .github/scripts/check-artifact-versions.sh "$(.github/scripts/release-version.sh)" dist
+      # Hygiene, and warn-only by design: this job's checkout is never
+      # version-synced, so its Cargo.toml is exactly what the tagged commit
+      # hands to every from-source install. Flag it when the tag has moved past
+      # it; the published artifacts are already guaranteed correct above.
+      - name: Warn if the checked-in version lags the tag
+        run: .github/scripts/check-tree-version.sh
       - uses: pypa/gh-action-pypi-publish@release/v1

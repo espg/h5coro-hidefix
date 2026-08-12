@@ -224,3 +224,38 @@ CI builds wheels for manylinux x86_64 + aarch64 (static libhdf5, `cmake`
 installed in the manylinux image) and macOS arm64, abi3 (`>=3.9`), one wheel
 per platform. The publish job triggers on version tags and publishes to PyPI
 via Trusted Publishing.
+
+## Releasing
+
+The version is written in exactly one place in the tree — `[package] version`
+in `Cargo.toml`, repeated by this crate's own `[[package]]` entry in
+`Cargo.lock`. `pyproject.toml` declares `dynamic = ["version"]`, so maturin
+takes the Python version from `Cargo.toml` as well; there is nothing to
+hand-edit there.
+
+To cut release `X`:
+
+```sh
+.github/scripts/sync-version.sh X   # rewrites Cargo.toml and Cargo.lock
+cargo metadata --locked --offline   # both agree; the lockfile is still valid
+git commit -am "bump version to X"  # lands on main, then tag the merged head
+git tag X && git push origin X
+```
+
+**The tag is what the build reads.** Every wheel/sdist job re-runs
+`sync-version.sh` against the pushed tag before maturin sees the tree, and the
+publish job refuses to upload an artifact whose filename does not carry the
+tag's version. A release therefore cannot ship a mislabeled wheel even if the
+bump commit is forgotten — which is the failure this guards: tag `0.3.2` was
+cut on a commit still saying `0.3.1`, and four green build jobs produced
+wheels named `0.3.1`.
+
+**The checked-in version is not decorative.** Anything built from the tree
+rather than from a release reads it directly and never sees the tag:
+`pip install git+https://github.com/espg/h5coro-hidefix`, a local
+`pip install .` or `maturin develop`, and any `cargo` consumer of a checkout.
+A stale value mislabels every one of those installs and makes `cargo metadata`
+report a version that was never released. The bump commit is part of each
+release, not an optional tidy-up — the tag and the tree must not drift. A
+release run emits a GitHub warning (`check-tree-version.sh`) when the two
+disagree; it never fails the job, since the artifacts are correct either way.
